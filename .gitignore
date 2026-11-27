@@ -1,0 +1,30 @@
+# Build-Ausgabe
+build/
+out/
+bin/
+obj/
+*.exe
+*.pdb
+*.ilk
+*.obj
+*.lib
+*.exp
+
+# Lokale Cheat-Config (Klassennamen, deine Anpassungen)
+*.cfg
+
+# Visual Studio / IDE
+.vs/
+*.vcxproj*
+*.sln
+CMakeUserPresets.json
+*.user
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+
+# Windows-Kram
+Thumbs.db
+desktop.ini

@@ -1,13 +1,10 @@
 // ============================================================
-//  ROB RUN — external cheat  |  ESP / aim lock / aimbot / freecam
-//  Auto-resolves classes+fields. No offsets, no Cheat Engine.
-//  Build x64 Release. Run as admin. INSERT = menu.
+//  ROB RUN — external cheat | ESP / aim lock / aimbot / freecam
+//  Reines Win32 + GDI. Keine Abhängigkeiten.
+//  cl /O2 /EHsc /std:c++17 RobRun.cpp /Fe:RobRun.exe user32.lib gdi32.lib
 // ============================================================
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <d3d11.h>
-#include <dxgi.h>
-#include <dwmapi.h>
 #include <tlhelp32.h>
 #include <DirectXMath.h>
 #include <vector>
@@ -20,31 +17,24 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#include <cctype>
+#include <cfloat>
 
-#include "imgui.h"
-#include "imgui_impl_win32.h"
-#include "imgui_impl_dx11.h"
-
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "dwmapi.lib")
-#pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
 
 using namespace DirectX;
-extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
-// ---------------- Il2Cpp layout (stable) ----------------
 constexpr uintptr_t K_IMAGE = 0x00;
 constexpr uintptr_t K_NAME  = 0x10;
 constexpr uintptr_t K_NS    = 0x18;
 constexpr uintptr_t K_PARENT_CAND[] = { 0x58, 0x50, 0x60 };
 
-// ---------------- Unity Transform (stable) ----------------
 constexpr uintptr_t T_POS = 0x38;
 constexpr uintptr_t T_ROT = 0x44;
 constexpr uintptr_t T_MAT = 0x80;
 
-// humanoid bone indices
 constexpr int B_HIPS = 0, B_CHEST = 8, B_NECK = 10, B_HEAD = 11;
 
 struct Vec2 { float x, y; };
@@ -53,23 +43,18 @@ struct Quat { float x, y, z, w; };
 static inline Vec3 operator-(const Vec3& a, const Vec3& b) { return { a.x-b.x, a.y-b.y, a.z-b.z }; }
 static inline float Len(const Vec3& v) { return std::sqrt(v.x*v.x + v.y*v.y + v.z*v.z); }
 
-// ============================================================
-//  Settings
-// ============================================================
 struct Settings {
     bool  esp = true, box = true, skeleton = true, name = true, health = true, dist = true, snapline = false;
     float maxDist = 400.f, skelDist = 150.f;
-
     bool  aim = false;
-    int   aimMode = 0;          // 0 = lock (soft), 1 = aimbot (snap)
+    int   aimMode = 0;
     int   aimKey = VK_RBUTTON;
     int   aimBone = B_HEAD;
     float fovRadius = 130.f;
     float smooth = 9.f;
-
     bool  freecam = false;
     float camSpeed = 14.f;
-    bool  menu = true;
+    bool  hud = true;
 };
 static Settings cfg;
 
@@ -205,7 +190,7 @@ private:
 static Memory mem;
 
 // ============================================================
-//  Auto resolver
+//  Auto-Resolver
 // ============================================================
 struct FieldTable { uintptr_t ptr = 0; size_t stride = 0; };
 
@@ -284,7 +269,7 @@ static std::vector<uintptr_t> FindInstances(uintptr_t klass, size_t maxHits = 25
 }
 
 // ============================================================
-//  Resolved game data
+//  Spieldaten
 // ============================================================
 struct Game {
     uintptr_t kPlayer = 0, kCamera = 0, kRenderer = 0;
@@ -323,7 +308,7 @@ static bool ResolveAll()
     g.kRenderer = FindKlass(cn.renderer);
 
     auto sample = FindInstances(g.kPlayer, 6);
-    if (sample.empty()) { g.err = "no players — be in a match"; return false; }
+    if (sample.empty()) { g.err = "keine Spieler — im Match sein"; return false; }
 
     g.oTransform = FieldOffset(g.kPlayer, cn.transform, [&](uint32_t o) {
         int good = 0;
@@ -380,7 +365,7 @@ static uintptr_t FindComponent(uintptr_t obj, uintptr_t klass)
 }
 
 // ============================================================
-//  Shared state
+//  Snapshot
 // ============================================================
 static const int SKEL[][2] = {
     {0,1},{1,2},{2,3},{3,4},{3,5},{5,6},{6,7},{3,8},{8,9},{9,10},
@@ -521,7 +506,7 @@ static Vec3 AimPoint(const Entity& e)
 static void RunAim(const Snapshot& s, const XMMATRIX& vp, int sw, int sh)
 {
     static uintptr_t locked = 0;
-    if (!cfg.aim || cfg.menu || !s.haveCam || !(GetAsyncKeyState(cfg.aimKey) & 0x8000)) { locked = 0; return; }
+    if (!cfg.aim || !s.haveCam || !(GetAsyncKeyState(cfg.aimKey) & 0x8000)) { locked = 0; return; }
 
     Vec2 center{ sw * 0.5f, sh * 0.5f };
 
@@ -589,53 +574,22 @@ static void RunFreecam(const Snapshot& s)
 }
 
 // ============================================================
-//  Overlay
+//  Overlay (GDI)
 // ============================================================
-static HWND g_game = nullptr, g_over = nullptr;
-static ID3D11Device* g_dev = nullptr;
-static ID3D11DeviceContext* g_ctx = nullptr;
-static IDXGISwapChain* g_swap = nullptr;
-static ID3D11RenderTargetView* g_rtv = nullptr;
+static HWND  g_game = nullptr, g_over = nullptr;
+static HDC   g_mem = nullptr;
+static HBITMAP g_bmp = nullptr;
+static int   g_w = 0, g_h = 0;
+static HFONT g_font = nullptr;
 
-static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l)
-{
-    if (ImGui_ImplWin32_WndProcHandler(h, m, w, l)) return true;
-    if (m == WM_DESTROY) { PostQuitMessage(0); return 0; }
-    return DefWindowProcW(h, m, w, l);
-}
-
-static bool CreateDevice()
-{
-    DXGI_SWAP_CHAIN_DESC sd{};
-    sd.BufferCount = 2;
-    sd.BufferDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    sd.BufferDesc.RefreshRate = { 0, 1 };
-    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    sd.OutputWindow = g_over;
-    sd.SampleDesc.Count = 1;
-    sd.Windowed = TRUE;
-    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-
-    D3D_FEATURE_LEVEL lvl;
-    const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
-    if (FAILED(D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
-        levels, 2, D3D11_SDK_VERSION, &sd, &g_swap, &g_dev, &lvl, &g_ctx))) return false;
-
-    ID3D11Texture2D* back = nullptr;
-    g_swap->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&back);
-    if (!back) return false;
-    g_dev->CreateRenderTargetView(back, nullptr, &g_rtv);
-    back->Release();
-    return g_rtv != nullptr;
-}
+static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) { return DefWindowProcW(h, m, w, l); }
 
 static bool InitOverlay()
 {
     WNDCLASSEXW wc{ sizeof(wc) };
-    wc.style = CS_VREDRAW | CS_HREDRAW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"rr_overlay";
+    wc.lpszClassName = L"rr_ov";
     RegisterClassExW(&wc);
 
     RECT cr{}; GetClientRect(g_game, &cr);
@@ -646,96 +600,56 @@ static bool InitOverlay()
         nullptr, nullptr, wc.hInstance, nullptr);
     if (!g_over) return false;
 
-    MARGINS m{ -1, -1, -1, -1 };
-    DwmExtendFrameIntoClientArea(g_over, &m);
-    if (!CreateDevice()) return false;
-
+    SetLayeredWindowAttributes(g_over, RGB(0, 0, 0), 0, LWA_COLORKEY);
     ShowWindow(g_over, SW_SHOW);
-    SetLayeredWindowAttributes(g_over, 0, 255, LWA_ALPHA);
-
-    IMGUI_CHECKVERSION();
-    ImGui::CreateContext();
-    ImGui::GetIO().IniFilename = nullptr;
-    ImGui::StyleColorsDark();
-    ImGui_ImplWin32_Init(g_over);
-    ImGui_ImplDX11_Init(g_dev, g_ctx);
+    g_font = CreateFontA(15, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, NONANTIALIASED_QUALITY, DEFAULT_PITCH, "Consolas");
     return true;
 }
 
-static void SetClickThrough(bool on)
+static void DrawOverlay(const Snapshot& s, const XMMATRIX& vp, int w, int h)
 {
-    LONG_PTR ex = GetWindowLongPtrW(g_over, GWL_EXSTYLE);
-    ex = on ? (ex | WS_EX_TRANSPARENT) : (ex & ~WS_EX_TRANSPARENT);
-    SetWindowLongPtrW(g_over, GWL_EXSTYLE, ex);
-}
-
-static void DrawMenu()
-{
-    ImGui::SetNextWindowSize({ 380, 470 }, ImGuiCond_FirstUseEver);
-    ImGui::Begin("ROB RUN", &cfg.menu);
-
-    if (ImGui::BeginTabBar("t")) {
-        if (ImGui::BeginTabItem("Aim")) {
-            ImGui::Checkbox("Enable", &cfg.aim);
-            ImGui::RadioButton("Lock (soft)", &cfg.aimMode, 0); ImGui::SameLine();
-            ImGui::RadioButton("Aimbot (snap)", &cfg.aimMode, 1);
-            ImGui::SliderFloat("FOV", &cfg.fovRadius, 10.f, 500.f, "%.0f px");
-            ImGui::SliderFloat("Smooth", &cfg.smooth, 1.f, 30.f, "%.1f");
-            const char* bn[] = { "Head", "Chest", "Hips" };
-            int b = cfg.aimBone == B_HEAD ? 0 : cfg.aimBone == B_CHEST ? 1 : 2;
-            if (ImGui::Combo("Bone", &b, bn, 3)) cfg.aimBone = b == 0 ? B_HEAD : b == 1 ? B_CHEST : B_HIPS;
-            const char* kn[] = { "RMB", "LMB", "Shift", "Alt" };
-            int k = cfg.aimKey == VK_RBUTTON ? 0 : cfg.aimKey == VK_LBUTTON ? 1 : cfg.aimKey == VK_SHIFT ? 2 : 3;
-            if (ImGui::Combo("Key", &k, kn, 4))
-                cfg.aimKey = k == 0 ? VK_RBUTTON : k == 1 ? VK_LBUTTON : k == 2 ? VK_SHIFT : VK_MENU;
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("ESP")) {
-            ImGui::Checkbox("Enable", &cfg.esp);
-            ImGui::Checkbox("Box", &cfg.box);
-            ImGui::Checkbox("Skeleton", &cfg.skeleton);
-            ImGui::Checkbox("Name", &cfg.name);
-            ImGui::Checkbox("Health", &cfg.health);
-            ImGui::Checkbox("Distance", &cfg.dist);
-            ImGui::Checkbox("Snaplines", &cfg.snapline);
-            ImGui::SliderFloat("Max dist", &cfg.maxDist, 20.f, 800.f, "%.0f m");
-            ImGui::SliderFloat("Skeleton dist", &cfg.skelDist, 10.f, 400.f, "%.0f m");
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem("World")) {
-            ImGui::Checkbox("Freecam", &cfg.freecam);
-            ImGui::SliderFloat("Speed", &cfg.camSpeed, 1.f, 60.f, "%.0f");
-            ImGui::TextDisabled("WASD fly, SPACE/CTRL up-down");
-            ImGui::EndTabItem();
-        }
-        ImGui::EndTabBar();
+    HDC screen = GetDC(g_over);
+    if (!g_mem) g_mem = CreateCompatibleDC(screen);
+    if (w != g_w || h != g_h) {
+        if (g_bmp) DeleteObject(g_bmp);
+        g_bmp = CreateCompatibleBitmap(screen, w, h);
+        SelectObject(g_mem, g_bmp);
+        g_w = w; g_h = h;
     }
-    ImGui::Separator();
-    ImGui::TextDisabled("INSERT menu   END unload   F2 rescan");
-    ImGui::End();
-}
 
-static void RenderFrame()
-{
-    if (IsIconic(g_game)) { std::this_thread::sleep_for(std::chrono::milliseconds(20)); return; }
+    RECT full{ 0, 0, w, h };
+    HBRUSH bg = CreateSolidBrush(RGB(0, 0, 0));
+    FillRect(g_mem, &full, bg);
+    DeleteObject(bg);
+    HGDIOBJ oldFont = SelectObject(g_mem, g_font);
 
-    RECT cr{}; GetClientRect(g_game, &cr);
-    POINT pt{ cr.left, cr.top }; ClientToScreen(g_game, &pt);
-    int w = cr.right - cr.left, h = cr.bottom - cr.top;
-    if (w <= 0 || h <= 0) return;
-    SetWindowPos(g_over, HWND_TOPMOST, pt.x, pt.y, w, h, SWP_NOACTIVATE);
+    auto line = [&](int x1, int y1, int x2, int y2, COLORREF c) {
+        HPEN p = CreatePen(PS_SOLID, 1, c);
+        HGDIOBJ o = SelectObject(g_mem, p);
+        MoveToEx(g_mem, x1, y1, nullptr); LineTo(g_mem, x2, y2);
+        SelectObject(g_mem, o); DeleteObject(p);
+    };
+    auto box = [&](int x, int y, int bw, int bh, COLORREF c) {
+        HPEN p = CreatePen(PS_SOLID, 1, c);
+        HGDIOBJ o = SelectObject(g_mem, p);
+        HGDIOBJ ob = SelectObject(g_mem, GetStockObject(NULL_BRUSH));
+        Rectangle(g_mem, x, y, x + bw, y + bh);
+        SelectObject(g_mem, ob); SelectObject(g_mem, o); DeleteObject(p);
+    };
+    auto fill = [&](int x, int y, int bw, int bh, COLORREF c) {
+        RECT r{ x, y, x + bw, y + bh };
+        HBRUSH b = CreateSolidBrush(c);
+        FillRect(g_mem, &r, b);
+        DeleteObject(b);
+    };
+    auto text = [&](int x, int y, const char* t, COLORREF c) {
+        SetTextColor(g_mem, c);
+        SetBkMode(g_mem, TRANSPARENT);
+        TextOutA(g_mem, x, y, t, (int)strlen(t));
+    };
 
-    Snapshot s;
-    { std::lock_guard<std::mutex> lk(g_mtx); s = g_snap; }
-
-    XMMATRIX vp = BuildVP(s.camPos, s.camRot, s.fov, (float)w / (float)h);
-
-    ImGui_ImplDX11_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    ImGui::GetIO().DisplaySize = { (float)w, (float)h };
-    ImGui::NewFrame();
-
-    auto* dl = ImGui::GetBackgroundDrawList();
+    const COLORREF RED = RGB(255, 80, 80), WHITE = RGB(235, 235, 235), GREEN = RGB(90, 255, 120), GREY = RGB(170, 170, 170);
 
     if (cfg.esp && s.haveCam) {
         for (auto& e : s.ents) {
@@ -745,47 +659,58 @@ static void RenderFrame()
             float bh = feet.y - head.y;
             if (bh < 4.f || bh > 1400.f) continue;
             float bw = bh * 0.42f;
-            ImU32 col = IM_COL32(255, 90, 90, 235);
 
             if (cfg.skeleton && e.boneMask)
                 for (auto& pr : SKEL) {
                     if (!(e.boneMask & (1u << pr[0])) || !(e.boneMask & (1u << pr[1]))) continue;
                     Vec2 a, b;
                     if (!W2S(vp, e.bone[pr[0]], w, h, a) || !W2S(vp, e.bone[pr[1]], w, h, b)) continue;
-                    dl->AddLine({ a.x, a.y }, { b.x, b.y }, IM_COL32(255, 255, 255, 215), 1.3f);
+                    line((int)a.x, (int)a.y, (int)b.x, (int)b.y, WHITE);
                 }
-            if (cfg.box) dl->AddRect({ head.x - bw / 2, head.y }, { head.x + bw / 2, feet.y }, col, 0.f, 0, 1.6f);
+            if (cfg.box) box((int)(head.x - bw / 2), (int)head.y, (int)bw, (int)bh, RED);
             if (cfg.health) {
                 float hp = std::clamp(e.hp / e.maxhp, 0.f, 1.f);
-                dl->AddRectFilled({ head.x - bw / 2 - 5, head.y }, { head.x - bw / 2 - 2, feet.y }, IM_COL32(0, 0, 0, 165));
-                dl->AddRectFilled({ head.x - bw / 2 - 5, feet.y - bh * hp }, { head.x - bw / 2 - 2, feet.y }, IM_COL32(90, 255, 120, 225));
+                int bx = (int)(head.x - bw / 2) - 5;
+                fill(bx, (int)head.y, 3, (int)bh, RGB(40, 40, 40));
+                fill(bx, (int)(feet.y - bh * hp), 3, (int)(bh * hp), GREEN);
             }
             if (cfg.name && !e.name.empty()) {
-                ImVec2 ts = ImGui::CalcTextSize(e.name.c_str());
-                dl->AddText({ head.x - ts.x / 2, head.y - ts.y - 2 }, IM_COL32(255, 255, 255, 245), e.name.c_str());
+                int tw = (int)strlen(e.name.c_str()) * 7;
+                text((int)(head.x - tw / 2), (int)head.y - 17, e.name.c_str(), WHITE);
             }
             if (cfg.dist) {
                 char b[24]; snprintf(b, sizeof(b), "%.0fm", e.dist);
-                ImVec2 ts = ImGui::CalcTextSize(b);
-                dl->AddText({ head.x - ts.x / 2, feet.y + 2 }, IM_COL32(200, 200, 200, 235), b);
+                text((int)head.x - 12, (int)feet.y + 2, b, GREY);
             }
-            if (cfg.snapline) dl->AddLine({ w / 2.f, (float)h }, { head.x, head.y }, IM_COL32(255, 255, 255, 130), 1.f);
+            if (cfg.snapline) line(w / 2, h, (int)head.x, (int)head.y, GREY);
         }
     }
 
-    if (cfg.aim) dl->AddCircle({ w / 2.f, h / 2.f }, cfg.fovRadius, IM_COL32(255, 255, 255, 100), 64, 1.f);
+    if (cfg.aim) {
+        HPEN p = CreatePen(PS_SOLID, 1, WHITE);
+        HGDIOBJ o = SelectObject(g_mem, p);
+        HGDIOBJ ob = SelectObject(g_mem, GetStockObject(NULL_BRUSH));
+        Ellipse(g_mem, w / 2 - (int)cfg.fovRadius, h / 2 - (int)cfg.fovRadius,
+                w / 2 + (int)cfg.fovRadius, h / 2 + (int)cfg.fovRadius);
+        SelectObject(g_mem, ob); SelectObject(g_mem, o); DeleteObject(p);
+    }
 
-    if (cfg.menu) DrawMenu();
+    if (cfg.hud) {
+        char l[128];
+        int y = 10;
+        snprintf(l, sizeof(l), "ESP [F2] %s   Skel [F3] %s", cfg.esp ? "ON" : "OFF", cfg.skeleton ? "ON" : "OFF");
+        text(10, y, l, GREEN); y += 18;
+        snprintf(l, sizeof(l), "Aim [F4] %s   Mode [F5] %s", cfg.aim ? "ON" : "OFF", cfg.aimMode ? "SNAP" : "LOCK");
+        text(10, y, l, GREEN); y += 18;
+        snprintf(l, sizeof(l), "Freecam [F6] %s   FOV %.0f [F7/F8]", cfg.freecam ? "ON" : "OFF", cfg.fovRadius);
+        text(10, y, l, GREEN); y += 18;
+        text(10, y, "F1 HUD   F9 rescan   END exit", GREY);
+        if (!g.ok) text(10, y + 20, ("FEHLER: " + g.err).c_str(), RED);
+    }
 
-    RunAim(s, vp, w, h);
-    RunFreecam(s);
-
-    ImGui::Render();
-    const float clear[4] = { 0, 0, 0, 0 };
-    g_ctx->OMSetRenderTargets(1, &g_rtv, nullptr);
-    g_ctx->ClearRenderTargetView(g_rtv, clear);
-    ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-    g_swap->Present(1, 0);
+    SelectObject(g_mem, oldFont);
+    BitBlt(screen, 0, 0, w, h, g_mem, 0, 0, SRCCOPY);
+    ReleaseDC(g_over, screen);
 }
 
 // ============================================================
@@ -794,7 +719,9 @@ static void RenderFrame()
 static std::string CfgPath()
 {
     char buf[MAX_PATH]{}; GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    std::string p = buf; return p.substr(0, p.rfind('\\')) + "\\RobRun.cfg";
+    std::string p = buf;
+    size_t s = p.rfind('\\');
+    return (s == std::string::npos ? p : p.substr(0, s)) + "\\RobRun.cfg";
 }
 
 static void LoadConfig()
@@ -803,7 +730,7 @@ static void LoadConfig()
     FILE* f = fopen(p.c_str(), "r");
     if (!f) {
         if ((f = fopen(p.c_str(), "w"))) {
-            fprintf(f, "[classes]\nplayer=%s\ncamera=%s\nrenderer=%s\n\n[fields]\nhealth=%s\nmaxHealth=%s\nname=%s\ntransform=%s\nbones=%s\n",
+            fprintf(f, "player=%s\ncamera=%s\nrenderer=%s\nhealth=%s\nmaxHealth=%s\nname=%s\ntransform=%s\nbones=%s\n",
                 cn.player.c_str(), cn.camera.c_str(), cn.renderer.c_str(),
                 cn.health.c_str(), cn.maxHealth.c_str(), cn.name.c_str(), cn.transform.c_str(), cn.bones.c_str());
             fclose(f);
@@ -829,6 +756,14 @@ static void LoadConfig()
     fclose(f);
 }
 
+static bool KeyEdge(int vk, bool& state)
+{
+    bool d = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    bool hit = d && !state;
+    state = d;
+    return hit;
+}
+
 // ============================================================
 //  Entry
 // ============================================================
@@ -836,7 +771,7 @@ int main()
 {
     LoadConfig();
 
-    printf("[*] waiting for ROB RUN...\n");
+    printf("[*] warte auf ROB RUN...\n");
     while (!g_game) {
         g_game = FindWindowW(L"UnityWndClass", nullptr);
         if (g_game) {
@@ -847,47 +782,52 @@ int main()
         Sleep(300);
     }
 
-    if (!mem.BuildRegions()) { printf("[!] region map failed\n"); getchar(); return 1; }
-    printf("[*] resolving %s / %s ...\n", cn.player.c_str(), cn.camera.c_str());
+    if (!mem.BuildRegions()) { printf("[!] regions\n"); getchar(); return 1; }
+    printf("[*] scanne %s / %s ...\n", cn.player.c_str(), cn.camera.c_str());
     if (!ResolveAll()) {
-        printf("[!] %s\n    fix RobRun.cfg, then re-run\n", g.err.c_str());
+        printf("[!] %s\n    RobRun.cfg anpassen, dann neu starten\n", g.err.c_str());
         getchar(); return 1;
     }
-    printf("[+] ok  player=%llX cam=%llX hp=0x%llX bones=0x%llX\n",
-        (unsigned long long)g.kPlayer, (unsigned long long)g.kCamera,
-        (unsigned long long)g.oHealth, (unsigned long long)g.oBones);
+    printf("[+] ok player=%llX cam=%llX\n", (unsigned long long)g.kPlayer, (unsigned long long)g.kCamera);
 
-    if (!InitOverlay()) { printf("[!] overlay failed\n"); getchar(); return 1; }
+    if (!InitOverlay()) { printf("[!] overlay\n"); getchar(); return 1; }
     std::thread(GameThread).detach();
 
-    bool menuDown = false;
+    bool s1 = false, s2 = false, s3 = false, s4 = false, s5 = false, s6 = false, s7 = false, s8 = false, s9 = false, sE = false;
+
     while (g_run) {
-        bool down = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
-        if (down && !menuDown) {
-            cfg.menu = !cfg.menu;
-            SetClickThrough(!cfg.menu);
-            SetForegroundWindow(g_over);
-        }
-        menuDown = down;
+        if (KeyEdge(VK_F1, s1)) cfg.hud = !cfg.hud;
+        if (KeyEdge(VK_F2, s2)) cfg.esp = !cfg.esp;
+        if (KeyEdge(VK_F3, s3)) cfg.skeleton = !cfg.skeleton;
+        if (KeyEdge(VK_F4, s4)) cfg.aim = !cfg.aim;
+        if (KeyEdge(VK_F5, s5)) cfg.aimMode = !cfg.aimMode;
+        if (KeyEdge(VK_F6, s6)) cfg.freecam = !cfg.freecam;
+        if (KeyEdge(VK_F7, s7)) cfg.fovRadius = std::max(20.f, cfg.fovRadius - 10.f);
+        if (KeyEdge(VK_F8, s8)) cfg.fovRadius = std::min(500.f, cfg.fovRadius + 10.f);
+        if (KeyEdge(VK_F9, s9)) { mem.BuildRegions(); if (!ResolveAll()) printf("[!] %s\n", g.err.c_str()); }
+        if (KeyEdge(VK_END, sE)) break;
 
-        if (GetAsyncKeyState(VK_END) & 0x8000) break;
-        if (GetAsyncKeyState(VK_F2) & 0x8000) {
-            mem.BuildRegions();
-            if (!ResolveAll()) printf("[!] %s\n", g.err.c_str());
-            else printf("[+] rescanned\n");
-        }
+        if (IsIconic(g_game)) { Sleep(20); continue; }
 
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
-        RenderFrame();
+        RECT cr{}; GetClientRect(g_game, &cr);
+        POINT pt{ cr.left, cr.top }; ClientToScreen(g_game, &pt);
+        int w = cr.right - cr.left, h = cr.bottom - cr.top;
+        if (w > 0 && h > 0) {
+            SetWindowPos(g_over, HWND_TOPMOST, pt.x, pt.y, w, h, SWP_NOACTIVATE);
+            Snapshot s;
+            { std::lock_guard<std::mutex> lk(g_mtx); s = g_snap; }
+            XMMATRIX vp = BuildVP(s.camPos, s.camRot, s.fov, (float)w / (float)h);
+            DrawOverlay(s, vp, w, h);
+            RunAim(s, vp, w, h);
+            RunFreecam(s);
+        }
+        Sleep(8);
     }
 
-    g_run = false; Sleep(50);
-    ImGui_ImplDX11_Shutdown(); ImGui_ImplWin32_Shutdown(); ImGui::DestroyContext();
-    if (g_rtv) g_rtv->Release();
-    if (g_swap) g_swap->Release();
-    if (g_ctx) g_ctx->Release();
-    if (g_dev) g_dev->Release();
+    g_run = false; Sleep(60);
+    if (g_bmp) DeleteObject(g_bmp);
+    if (g_font) DeleteObject(g_font);
+    if (g_mem) DeleteDC(g_mem);
     DestroyWindow(g_over);
     return 0;
 }
